@@ -33,8 +33,8 @@ Below are the visualizations of the agent's load balancing performance in both r
 
 1.  **Clone the repository:**
     ```bash
-    git clone https://github.com/yourusername/LoadBalancing.git
-    cd LoadBalancing
+    git clone https://github.com/Zhao3miao/LoadBalancing-Release.git
+    cd LoadBalancing-Release
     ```
 
 2.  **Create and activate the Conda environment:**
