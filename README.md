@@ -1,32 +1,35 @@
-# A Counterfactual Framework for Data-Scarce Offline RL in Mobility Load Balancing
+# Physical Structure-Guided Offline Reinforcement Learning for Data-Scarce Mobility Load Balancing
 
-> **⚠️ Disclaimer**: This project and its corresponding paper have not yet undergone peer review. The code is provided for research purposes only. Please do __NOT__ download or use this repo. The content of this repo may be modified, added, or removed depending on the review status.
+> **⚠️ Disclaimer**:  
+> 1. This project and its corresponding paper have not yet undergone peer review.  The code is provided for research purposes only. Please do __NOT__ download or use this repo.  
+> 2. The content of this repo may be modified, added, or removed depending on the review status.  
+> 3. The results generated in this repo do not represent the final results presented in the paper, as some content requires manual processing. 
 
 ## 📖 Project Overview
 
-This repository implements a **Counterfactual Framework** for addressing data scarcity and distributional shift challenges in **Offline Reinforcement Learning (RL)** for **Mobility Load Balancing (MLB)**.
+This repository implements Physical **Structure-Guided Soft Actor-Critic (SG-SAC)**, an offline reinforcement learning method for **Mobility Load Balancing (MLB)** with limited target-environment data.
 
-Mobility Load Balancing is critical for 5G/6G networks but is difficult to optimize using traditional Online RL due to safety risks and service interruptions. Offline RL offers a safe alternative but suffers from data scarcity in real-world deployments. 
+MLB adjusts cell individual offsets (CIOs) to redistribute users among base stations as mobility patterns change. Offline RL learns this control policy from historical measurements without online exploration, but effective generalization requires the policy to use the high-dimensional user-set, temporal, and directed-link structures of MLB observations.
 
-Our framework solves this by combining **Counterfactual** with **Deep Reinforcement Learning**:
-1.  **Causal Generative Model**: Learns disentangled representations of global mobility contexts and local micro-dynamics.
-2.  **Counterfactual Augmentation**: Generates physically consistent "what-if" scenarios (counterfactual states) via latent space interventions.
-3.  **Physics-Informed Reward**: Uses wireless propagation laws to provide ground-truth rewards for synthetic states, ensuring reliability.
+SG-SAC aligns policy learning with these structures through three components:
+1.  **Permutation-Invariant Observation Encoding**: Encodes current RSRP measurements, CIO configurations, and serving-cell associations across the unordered user set.
+2.  **Mobility Context Encoding**: Extracts population-level and directed-link-specific contexts from recent user trajectories.
+3.  **Link-Conditioned Policy Modulation**: Uses mobility contexts to adapt the current-observation policy for each directed CIO control link.
 
-By augmenting limited real-world data with these counterfactual transitions, we train a **Soft Actor-Critic (SAC)** agent that achieves robust generalization in both synthetic and realistic tracking scenarios.
+The repository evaluates SG-SAC in synthetic and realistic map-based scenarios under source-only, limited-target, and full-target data protocols. It includes MLP-SAC, GRU-SAC, Transformer SAC, Bipartite-GNN SAC, CQL, and TD3+BC, together with structural ablations, history-length studies, and convergence experiments.
 
 ## 🖼️ Visualizations
 
-Below are the visualizations of the agent's load balancing performance in both real-world (OSM-based) and synthetic environments.
+The following animations show SG-SAC controlling CIO-based load balancing in the realistic OpenStreetMap-based and synthetic environments.
 
 <p align="center">
-  <strong>Real-World Scenario (OSM)</strong><br>
-  <img src="real_scenarios/visualizations/animation.gif" width="80%" alt="Real Scenario Animation">
+  <strong>Realistic Map-Based Scenario (OSM)</strong><br>
+  <img src="plot/real_animation.gif" width="80%" alt="Realistic Scenario Animation">
 </p>
 
 <p align="center">
   <strong>Synthetic Scenario</strong><br>
-  <img src="synthetic_scenarios/visualizations/animation.gif" width="80%" alt="Synthetic Scenario Animation">
+  <img src="plot/synthetic_animation.gif" width="80%" alt="Synthetic Scenario Animation">
 </p>
 
 ## 🛠️ Installation
@@ -39,8 +42,8 @@ Below are the visualizations of the agent's load balancing performance in both r
 
 2.  **Create and activate the Conda environment:**
     ```bash
-    conda create -n cf_mlb python=3.7
-    conda activate cf_mlb
+    conda create -n sg_sac python=3.7
+    conda activate sg_sac
     ```
 
 3.  **Install dependencies:**
@@ -51,71 +54,66 @@ Below are the visualizations of the agent's load balancing performance in both r
 ## 🚀 Quick Start & Reproduction
 
 ### 1. View Existing Results
-*   **Main Results**: Run `python aggregate_experiments.py` to see the summarized performance table.
-*   **Visualizations**: Check the `./plot` directory for PCA visualizations of state space coverage.
-*   **Parameter Analysis**: Detailed parameter studies can be found in `https://drive.google.com/file/d/1VzhVcVVflma3W6DpVrISdbQInWguEdvL/view?usp=drive_link`.
+*   **Download Results**: Download the complete experimental results (approximately 17 GB) from [Hugging Face](https://huggingface.co/buckets/Zhao3miao/LoadBalancing).
+*   **Main Results**: Run `python summarize_results.py` to generate the aggregated CSV and Markdown tables from evaluation files under `results/`.
+*   **Visualizations**: Run `python plot/render.py` to reproduce the SG-SAC animations from trained checkpoints.
 
 ### 2. Reproduce Experiments
 
-Follow these steps to train and evaluate the models from scratch.
+The experiment configuration is recorded in `configs/final_experiment.yaml`. Every shell driver accepts one positional seed; the paper uses seeds 42, 233, and 666.
 
 #### Step 1: Data Generation (Optional)
-> **Note**: This step involves randomness. Regenerating data may lead to slight variations in results compared to the paper. If you wish to strictly benchmark against our pre-calculated models, skip this step.
+> **Note**: Scenario YAML files are included in the repository. Regenerate them only when new mobility realizations are required. Offline datasets must be collected and prepared for each experiment seed before training.
 
 ```bash
-# Generate scenarios and collect offline training data
+# Generate scenario configurations
 python synthetic_scenarios/generate_scenario.py
 python real_scenarios/generate_scenarios.py
 
-python synthetic_scenarios/collect_offline_data.py
-python real_scenarios/collect_offline_data.py
+# Collect 64 trajectories per environment for seed 42
+python synthetic_scenarios/collect_offline_data.py --output_root results/synthetic/prb50_offline_data --seed 42 --seed_subdir --num_trajectories 64 --trajectory_subdir
+python real_scenarios/collect_offline_data.py --output_root results/real/offline_data --seed 42 --seed_subdir --num_trajectories 64 --trajectory_subdir
+
+# Materialize the fixed 20% target-support datasets
+python prepare_offline_data.py --mode fixed --source_root results/synthetic/prb50_offline_data --output_root results/synthetic/prb50_target20_data --seed 42 --train_scenarios BS1_right_BS2_right BS2_left_BS3_left --test_scenarios BS1_right_BS2_loiter_BS3_left BS1_right_BS2_right_BS3_left BS1_right_BS3_left
+python prepare_offline_data.py --mode fixed --source_root results/real/offline_data --output_root results/real/target20_data --seed 42 --train_scenarios BS1_right_BS2_right BS2_left_BS3_left --test_scenarios BS1_right_BS2_loiter_BS3_left BS1_right_BS2_right_BS3_left BS1_right_BS3_left
 ```
 
 #### Step 2: Training
-Train the Counterfactual (CF) framework and baselines (SAC, MOPO, etc.) across all scenarios.
-*   `experiments1`, `experiments2`, `experiments3`: Independent experimental runs initialized with different random seeds to ensure statistical reliability.
+Train SG-SAC and the learning baselines across the source-only, limited-target, and full-target protocols.
+*   Use `scripts/run_main_experiment.sh` for SG-SAC and the non-graph learning baselines, `scripts/run_gnn_experiment.sh` for Bipartite-GNN SAC, or `scripts/run_experiment.sh` for the complete baseline, main, ablation, history-length, convergence, and checkpoint suite.
 
 ```bash
-# Train models for Synthetic Scenarios
-python run_synthetic_experiments1.sh
-python run_synthetic_experiments2.sh
-python run_synthetic_experiments3.sh
-
-# Train models for Real-World Scenarios
-python run_real_experiments1.sh
-python run_real_experiments2.sh
-python run_real_experiments3.sh
+# Main experiments for the three paper seeds
+bash scripts/run_main_experiment.sh 42
+bash scripts/run_main_experiment.sh 233
+bash scripts/run_main_experiment.sh 666
 ```
 
 #### Step 3: Evaluation
-Evaluate the trained policies on the test scenarios.
 
 ```bash
-# Evaluate Synthetic Models
-python run_synthetic_evals1.sh
-python run_synthetic_evals2.sh
-python run_synthetic_evals3.sh
+# Evaluate a synthetic SG-SAC checkpoint
+python eval_structured_sac_offline.py --results_dir "../results/experiments/synthetic/structured_sac/seed_42/target20" --scenario_name BS1_right_BS2_right_BS3_left
 
-# Evaluate Real-World Models
-python run_real_evals1.sh
-python run_real_evals2.sh
-python run_real_evals3.sh
+# Evaluate a realistic map-based SG-SAC checkpoint
+python eval_structured_sac_offline.py --env real --results_dir "../results/experiments/real/structured_sac/seed_42/target20" --scenario_name BS1_right_BS2_right_BS3_left
 ```
 
 #### Step 4: Aggregate Results
-Collect all evaluation metrics into a summary CSV file.
+Aggregate the evaluation JSON files into CSV and Markdown summaries.
 
 ```bash
-python aggregate_experiments.py
+python summarize_results.py
 ```
 
 ## 📄 License and Contributing
 
-This project uses multiple open-source components. 
+This project uses multiple open-source components.
 *   **Code**: Released under the license specified in [LICENSE](LICENSE).
 *   **Data**: Scenario data is generated based on OpenStreetMap (ODbL).
 
-Issues and Pull Requests are welcome! By submitting code, you agree that your contributions will be released under the same license as the project.
+By submitting code, you agree that your contributions will be released under the same license as the project.
 
 ## 🔗 Citation
 

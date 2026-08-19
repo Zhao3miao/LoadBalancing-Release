@@ -6,12 +6,13 @@ import matplotlib.animation as animation
 from collections import deque
 import math
 import os
+from env.factored_mlb import FactoredMLBMixin
 
 plt.rcParams["font.family"] = "Times New Roman"
 plt.rcParams["mathtext.fontset"] = "stix"
 
 
-class CIOLoadBalancingEnv(gym.Env):
+class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
     def __init__(self, config):
         super(CIOLoadBalancingEnv, self).__init__()
 
@@ -25,33 +26,24 @@ class CIOLoadBalancingEnv(gym.Env):
         self.base_stations = self.config["base_stations"]
         self.mobile_devices = self.config["mobile_devices"]
 
-        # COST Hata model parameters
-        self.f_c = 2000  # Carrier frequency (MHz)
-        self.h_b = 30  # Base station antenna height (m)
-        self.h_m = 1.5  # UE antenna height (m)
-        self.P_tx_dBm = 20  # eNodeB transmit power (dBm)
-        self.G_tx = 14  # Base station antenna gain (dBi) - typical value
-        self.G_rx = 0  # UE antenna gain (dBi)
-        self.cable_loss = 2  # Cable loss (dB) - typical value
+        self.f_c = 2000
+        self.h_b = 30
+        self.h_m = 1.5
+        self.P_tx_dBm = 20
+        self.G_tx = 14
+        self.G_rx = 0
+        self.cable_loss = 2
 
-        # Initialize CIO matrix (CIO values between base stations)
         self.cio_matrix = {}
         for i, bs_i in enumerate(self.base_stations):
             for j, bs_j in enumerate(self.base_stations):
                 if i != j:
-                    self.cio_matrix[(bs_i["id"], bs_j["id"])] = 0  # Initial CIO is 0
+                    self.cio_matrix[(bs_i["id"], bs_j["id"])] = 0
 
-        # State space: only contains RSRP values
-        self.num_base_stations = len(self.base_stations)
-        self.num_devices = len(self.mobile_devices)
-        self.state_dim = (
-            self.num_base_stations * self.num_devices
-        )  # Only contains RSRP features
+        self._configure_factored_spaces()
         self.observation_space = gym.spaces.Box(
             low=-np.inf, high=np.inf, shape=(self.state_dim,), dtype=np.float32
         )
-
-        self.action_dim = len(self.base_stations) * (len(self.base_stations) - 1)
         self.action_space = gym.spaces.Box(
             low=-1, high=1, shape=(self.action_dim,), dtype=np.float32
         )
@@ -61,14 +53,14 @@ class CIOLoadBalancingEnv(gym.Env):
         self.rendering = False
 
         self.save_animation_path = self.config.get("save_animation_path", None)
-        self.frames = []  # Store animation frames
+        self.frames = []
 
         self.throughput_history = deque(maxlen=100)
         self.fairness_history = deque(maxlen=100)
         self.blocking_history = deque(maxlen=100)
         self.average_load_history = deque(
             maxlen=100
-        )  # New: average load history recording
+        )
 
         self.device_trajectories = {}
         for device in self.mobile_devices:
@@ -81,18 +73,24 @@ class CIOLoadBalancingEnv(gym.Env):
         self.throughput_history.clear()
         self.fairness_history.clear()
         self.blocking_history.clear()
+        self._reset_transition_metrics()
 
         for device in self.mobile_devices:
             device["current_position"] = device["trajectory"][0]["position"]
             device["connected_bs"] = None
             device["rsrp_measurements"] = {}
+            device["recent_handover"] = 0.0
+            device["previous_connected_bs_id"] = None
 
         for bs in self.base_stations:
             bs["connected_devices"] = []
             bs["load"] = 0
             bs["throughput"] = 0
             bs["resource_utilization"] = 0
-            bs["mcs_distribution"] = [0] * 10  # Only record first 10 MCS indices
+            bs["offered_load"] = 0
+            bs["served_utilization"] = 0
+            bs["required_prbs"] = 0
+            bs["mcs_distribution"] = [0] * 10
 
         for key in self.cio_matrix:
             self.cio_matrix[key] = 0
@@ -130,7 +128,6 @@ class CIOLoadBalancingEnv(gym.Env):
                     middle_bs["connected_devices"].append(device)
 
         self._measure_rsrp()
-        # self._update_connections()
 
         self._calculate_load()
         throughput = self._calculate_throughput()
@@ -151,32 +148,22 @@ class CIOLoadBalancingEnv(gym.Env):
         return self._get_observation(), {}
 
     def step(self, action):
-        action_index = 0
-        for i, bs_i in enumerate(self.base_stations):
-            for j, bs_j in enumerate(self.base_stations):
-                if i != j:
-                    cio = action[action_index] * 6
-                    cio = max(-6, min(6, cio))  # Limit CIO to [-6, 6]
-                    self.cio_matrix[(bs_i["id"], bs_j["id"])] = cio
-
-                    action_index += 1
-
+        old_cio_matrix = self.cio_matrix.copy()
+        self._apply_cio_action(action)
+        self.current_time += 1
+        self._update_device_positions()
+        self._measure_rsrp()
+        self.last_handover_baseline, self.last_pingpong_baseline = self._get_hypothetical_connections(old_cio_matrix)
         self._update_connections()
-
         self._calculate_load()
+
         throughput = self._calculate_throughput()
         fairness = self._calculate_fairness()
         blocking = self._calculate_blocking()
 
         loads = [bs["resource_utilization"] for bs in self.base_stations]
         load_balance = -np.std(loads) if loads else 0
-
         reward = self._calculate_reward(throughput, fairness, blocking)
-
-        self.current_time += 1
-        self._update_device_positions()
-
-        self._measure_rsrp()
 
         done = self.current_time >= self.total_time
 
@@ -188,31 +175,34 @@ class CIOLoadBalancingEnv(gym.Env):
         for device in self.mobile_devices:
             self.device_trajectories[device["id"]].append(device["current_position"])
 
-        rsrp_matrix = np.zeros((self.num_base_stations, self.num_devices))
-        for i, bs in enumerate(self.base_stations):
-            for j, device in enumerate(self.mobile_devices):
-                rsrp_matrix[i, j] = device["rsrp_measurements"].get(bs["id"], 0.0)
-
         info = {
             "throughput": throughput,
             "fairness": fairness,
             "blocking": blocking,
             "load_balance": load_balance,
             "non_blocked": 1 - blocking,
-            "rsrp_matrix": rsrp_matrix,
+            "handover_count": self.last_handover_count,
+            "pingpong_count": self.last_pingpong_count,
+            "cio_change": self.last_cio_change_magnitude,
+            "cell_loads": np.array(loads, dtype=np.float32),
+            "offered_loads": np.array(loads, dtype=np.float32),
+            "served_utilizations": np.array(
+                [bs.get("served_utilization", 0.0) for bs in self.base_stations],
+                dtype=np.float32,
+            ),
+            "required_prbs": np.array(
+                [bs.get("required_prbs", 0) for bs in self.base_stations],
+                dtype=np.float32,
+            ),
+            "total_prbs": self._total_prbs(),
+            "serving_cell_ids": self._get_serving_cell_ids(),
+            "rsrp_matrix": self._get_rsrp_matrix(),
         }
 
         return self._get_observation(), reward, done, False, info
 
     def _get_observation(self):
-        state = []
-
-        for bs in self.base_stations:
-            for device in self.mobile_devices:
-                rsrp_value = device["rsrp_measurements"].get(bs["id"], 0.0)
-                state.append(rsrp_value)
-
-        return np.array(state, dtype=np.float32)
+        return self._build_observation()
 
     def _update_device_positions(self):
         for device in self.mobile_devices:
@@ -234,13 +224,13 @@ class CIOLoadBalancingEnv(gym.Env):
         C_m: city center correction factor (0 dB for medium city, 3 dB for metropolitan)
         a(h_m): mobile station antenna height correction factor
         """
-        d_km = max(distance_m / 1000.0, 0.02)  # Minimum 20m
+        d_km = max(distance_m / 1000.0, 0.02)
 
         f = self.f_c
 
         a_hm = (1.1 * math.log10(f) - 0.7) * self.h_m - (1.56 * math.log10(f) - 0.8)
 
-        C_m = 0  # Assume medium city/suburban environment
+        C_m = 0
 
         loss = (
             46.3
@@ -271,6 +261,11 @@ class CIOLoadBalancingEnv(gym.Env):
                 device["rsrp_measurements"][bs["id"]] = rsrp
 
     def _update_connections(self):
+        self.last_handover_count = 0
+        self.last_pingpong_count = 0
+        for device in self.mobile_devices:
+            device["recent_handover"] = 0.0
+
         for device in self.mobile_devices:
             best_bs = None
             best_score = -np.inf
@@ -308,63 +303,68 @@ class CIOLoadBalancingEnv(gym.Env):
                     best_score = score
                     best_bs = bs
 
-            if device["connected_bs"]["id"] != best_bs["id"]:
-                if device["connected_bs"] is not None:
-                    device["connected_bs"]["connected_devices"].remove(device)
+            current_bs_id = current_bs["id"] if current_bs is not None else None
+            best_bs_id = best_bs["id"] if best_bs is not None else None
+
+            if current_bs_id != best_bs_id:
+                self.last_handover_count += 1
+                device["recent_handover"] = 1.0
+                if device.get("previous_connected_bs_id") == best_bs_id:
+                    self.last_pingpong_count += 1
+
+                if current_bs is not None and device in current_bs["connected_devices"]:
+                    current_bs["connected_devices"].remove(device)
+                device["previous_connected_bs_id"] = current_bs_id
                 device["connected_bs"] = best_bs
-                best_bs["connected_devices"].append(device)
+                if best_bs is not None:
+                    best_bs["connected_devices"].append(device)
 
     def _calculate_load(self):
-        total_prbs = 25
-        user_demand_bps = self.config.get("user_demand", 1024 * 1000)
+        total_prbs = self._total_prbs()
+        user_demand_bps = self._user_demand_bps()
+        prb_bandwidth = self._prb_bandwidth()
 
         for bs in self.base_stations:
-            bs["throughput"] = 0
+            bs["throughput"] = 0.0
             bs["mcs_distribution"] = [0] * 10
-
             current_bs_prb_usage = 0
 
             for device in bs["connected_devices"]:
                 rsrp = device["rsrp_measurements"].get(bs["id"], -120)
-                min_rsrp = -110
-                max_rsrp = -65
-
+                min_rsrp, max_rsrp = -110, -65
                 if rsrp >= max_rsrp:
                     mcs_index = 9
                 elif rsrp <= min_rsrp:
                     mcs_index = 0
                 else:
                     mcs_index = int(9 * (rsrp - min_rsrp) / (max_rsrp - min_rsrp))
-
                 bs["mcs_distribution"][mcs_index] += 1
-
                 spectral_efficiency = 0.5 + mcs_index * 0.5
-
-                prb_bandwidth = 180 * 1000
-
                 rate_per_prb = spectral_efficiency * prb_bandwidth
-
-                if rate_per_prb > 0:
-                    required_prbs_user = math.ceil(user_demand_bps / rate_per_prb)
-                else:
-                    required_prbs_user = total_prbs
-
-                current_bs_prb_usage += required_prbs_user
-
-                device["required_prbs"] = required_prbs_user
+                required_prbs = (
+                    math.ceil(user_demand_bps / rate_per_prb)
+                    if rate_per_prb > 0
+                    else total_prbs
+                )
+                current_bs_prb_usage += required_prbs
+                device["required_prbs"] = required_prbs
                 device["rate_per_prb"] = rate_per_prb
 
-            bs["resource_utilization"] = min(current_bs_prb_usage / total_prbs, 1.0)
+            offered_load = current_bs_prb_usage / total_prbs
+            bs["required_prbs"] = current_bs_prb_usage
+            bs["offered_load"] = offered_load
+            bs["served_utilization"] = min(offered_load, 1.0)
+            bs["resource_utilization"] = offered_load
+            bs["load"] = offered_load
 
-            if current_bs_prb_usage <= total_prbs:
-                for device in bs["connected_devices"]:
-                    bs["throughput"] += user_demand_bps
-            else:
-                scaling_factor = total_prbs / current_bs_prb_usage
-                for device in bs["connected_devices"]:
-                    allocated_prbs = device["required_prbs"] * scaling_factor
-                    achieved_rate = allocated_prbs * device["rate_per_prb"]
-                    bs["throughput"] += achieved_rate
+            scaling_factor = min(1.0, total_prbs / current_bs_prb_usage) if current_bs_prb_usage else 1.0
+            for device in bs["connected_devices"]:
+                achieved_rate = min(
+                    user_demand_bps,
+                    device["required_prbs"] * scaling_factor * device["rate_per_prb"],
+                )
+                device["achieved_rate"] = achieved_rate
+                bs["throughput"] += achieved_rate
 
     def _calculate_throughput(self):
         throughput = 0
@@ -383,81 +383,38 @@ class CIOLoadBalancingEnv(gym.Env):
         )
 
     def _calculate_blocking(self):
-        blocked = 0
         blocked_bps = 512 * 1000
-        user_demand_bps = self.config.get("user_demand", 1024 * 1000)
-        total_prbs = 25  # 5 MHz
-
-        for device in self.mobile_devices:
-            if device["connected_bs"] is None:
-                blocked += 1
-            else:
-                bs = device["connected_bs"]
-
-                if bs["resource_utilization"] >= 1.0:
-                    rsrp = device["rsrp_measurements"].get(bs["id"], -120)
-                    min_rsrp = -110
-                    max_rsrp = -80
-                    if rsrp >= max_rsrp:
-                        mcs_index = 9
-                    elif rsrp <= min_rsrp:
-                        mcs_index = 0
-                    else:
-                        mcs_index = int(9 * (rsrp - min_rsrp) / (max_rsrp - min_rsrp))
-
-                    spectral_efficiency = 0.5 + mcs_index * 0.5
-                    rate_per_prb = spectral_efficiency * 180 * 1000
-
-                    if rate_per_prb > 0:
-                        required_prbs_user = math.ceil(user_demand_bps / rate_per_prb)
-                    else:
-                        required_prbs_user = total_prbs
-
-                    total_required_prbs = 0
-                    for d in bs["connected_devices"]:
-                        r = d["rsrp_measurements"].get(bs["id"], -120)
-                        if r >= max_rsrp:
-                            m = 9
-                        elif r <= min_rsrp:
-                            m = 0
-                        else:
-                            m = int(9 * (r - min_rsrp) / (max_rsrp - min_rsrp))
-                        se = 0.5 + m * 0.5
-                        rp = se * 180 * 1000
-                        if rp > 0:
-                            total_required_prbs += math.ceil(user_demand_bps / rp)
-                        else:
-                            total_required_prbs += total_prbs
-
-                    if total_required_prbs > total_prbs:
-                        scaling_factor = total_prbs / total_required_prbs
-                        achieved_rate = (
-                            required_prbs_user * scaling_factor * rate_per_prb
-                        )
-                    else:
-                        achieved_rate = user_demand_bps
-                else:
-                    achieved_rate = user_demand_bps
-
-                if achieved_rate < blocked_bps:
-                    blocked += 1
-
-        return blocked / len(self.mobile_devices) if self.mobile_devices else 0
+        blocked = sum(
+            1
+            for device in self.mobile_devices
+            if device.get("connected_bs") is None
+            or device.get("achieved_rate", 0.0) < blocked_bps
+        )
+        return blocked / len(self.mobile_devices) if self.mobile_devices else 0.0
 
     def _calculate_reward(self, throughput, fairness, blocking):
-        reward_type = self.config.get("reward_config", {}).get("type", "throughput")
+        reward_type = self.config.get("reward_config", {}).get(
+            "type", "structured_mlb"
+        )
 
         if reward_type == "throughput":
-            max_throughput_per_bs = 25 * 5.0 * 180 * 1000  # bps
+            max_throughput_per_bs = self._max_throughput_per_bs()
             max_possible_throughput = self.num_base_stations * max_throughput_per_bs
+            if max_possible_throughput > 0:
+                return throughput / max_possible_throughput
+            return 0
 
         elif reward_type == "non_blocked":
             return 1 - blocking
         elif reward_type == "load_balance":
             loads = [bs["resource_utilization"] for bs in self.base_stations]
             return -np.std(loads)
+        elif reward_type in ("structured_mlb", "mlb_structured"):
+            return self._structured_mlb_reward(throughput, blocking)
+        elif reward_type == "structured_mlb_cf_debiased":
+            return self._structured_mlb_reward(throughput, blocking, use_cf_debias=True)
         elif reward_type == "throughput_and_balance":
-            max_throughput_per_bs = 25 * 5.0 * 180 * 1000  # bps
+            max_throughput_per_bs = self._max_throughput_per_bs()
             max_possible_throughput = self.num_base_stations * max_throughput_per_bs
             if max_possible_throughput > 0:
                 normalized_throughput = throughput / max_possible_throughput
@@ -715,91 +672,6 @@ class CIOLoadBalancingEnv(gym.Env):
         """Call this method at the end of the environment to save animation"""
         if self.save_animation_path and self.frames:
             self._save_animation()
-
-    @staticmethod
-    def counterfactual_inference(
-        config, rsrp_matrix_t, counterfactual_action, rsrp_matrix_t1
-    ):
-        """
-        Counterfactual inference method (static method)
-        Receives RSRP matrix at time t, counterfactual action a_t, RSRP matrix at time t+1
-        Calculates device connection states to base stations (CIO all 0), then calculates reward based on t+1 RSRP matrix and counterfactual action at
-        Returns complete s_t, a_t, r_t, s_t+1
-
-        Args:
-            config: Environment configuration
-            rsrp_matrix_t: RSRP matrix at time t [num_base_stations, num_devices]
-            counterfactual_action: Counterfactual action [action_dim]
-            rsrp_matrix_t1: RSRP matrix at time t+1 [num_base_stations, num_devices]
-
-        Returns:
-            state_t: State at time t [state_dim]
-            action_t: Counterfactual action [action_dim]
-            reward_t: Counterfactual reward [1]
-            state_t1: State at time t+1 [state_dim]
-        """
-        # Create a temporary environment instance for calculation, do not modify the original environment state
-        temp_env = CIOLoadBalancingEnv(config)
-
-        # Step 1: Set RSRP at time t and calculate connection states (CIO all 0)
-        temp_env._set_rsrp_from_matrix(rsrp_matrix_t)
-
-        # Reset CIO matrix to all zeros
-        for key in temp_env.cio_matrix:
-            temp_env.cio_matrix[key] = 0
-
-        # Update connection states (based on RSRP at time t and CIO=0)
-        temp_env._update_connections()
-
-        # Calculate load and performance metrics at time t
-        temp_env._calculate_load()
-
-        # Get state at time t
-        state_t = temp_env._get_observation()
-
-        # Step 2: Apply counterfactual action
-        action_index = 0
-        for i, bs_i in enumerate(temp_env.base_stations):
-            for j, bs_j in enumerate(temp_env.base_stations):
-                if i != j:
-                    cio = counterfactual_action[action_index] * 6
-                    cio = max(-6, min(6, cio))
-                    temp_env.cio_matrix[(bs_i["id"], bs_j["id"])] = cio
-                    action_index += 1
-
-        # Step 3: Set RSRP at time t+1
-        temp_env._set_rsrp_from_matrix(rsrp_matrix_t1)
-
-        # Step 4: Update connection states at time t+1
-        temp_env._update_connections()
-
-        # Calculate load and performance metrics at time t+1
-        temp_env._calculate_load()
-        throughput = temp_env._calculate_throughput()
-        fairness = temp_env._calculate_fairness()
-        blocking = temp_env._calculate_blocking()
-
-        # Calculate counterfactual reward
-        reward_t = temp_env._calculate_reward(throughput, fairness, blocking)
-
-        # Get state at time t+1
-        state_t1 = temp_env._get_observation()
-
-        # Clean up temporary environment
-        del temp_env
-
-        return state_t, counterfactual_action, reward_t, state_t1
-
-    def _set_rsrp_from_matrix(self, rsrp_matrix):
-        """
-        Set device RSRP measurements from RSRP matrix
-
-        Args:
-            rsrp_matrix: RSRP matrix [num_base_stations, num_devices]
-        """
-        for i, bs in enumerate(self.base_stations):
-            for j, device in enumerate(self.mobile_devices):
-                device["rsrp_measurements"][bs["id"]] = rsrp_matrix[i, j]
 
     def __call__(self):
         return self

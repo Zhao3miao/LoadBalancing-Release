@@ -1,0 +1,159 @@
+schema_version: 4
+
+project:
+  direction: permutation_invariant_structured_offline_rl
+  primary_target: target20
+
+seeds: [42, 233, 666]
+
+scenarios:
+  train:
+    - BS1_right_BS2_right
+    - BS2_left_BS3_left
+  test:
+    - BS1_right_BS2_loiter_BS3_left
+    - BS1_right_BS2_right_BS3_left
+    - BS1_right_BS3_left
+
+environment:
+  common:
+    prb_bandwidth: 180000
+    user_demand_bps: 1024000
+    observation_type: structured
+    action_mode: delta
+    delta_scale: 0.5
+    reward_type: structured_mlb
+    reward_weights:
+      load: 1.0
+      handover: 1.0
+  synthetic:
+    total_prbs: 50
+    trajectory_count: 64
+    policy_training_steps: 20000
+    data_subdir: traj_64
+    offline_data_root: results/synthetic/prb50_offline_data
+    target20_data_root: results/synthetic/prb50_target20_data
+  real:
+    total_prbs: 50
+    trajectory_count: 64
+    policy_training_steps: 20000
+    data_subdir: traj_64
+    offline_data_root: results/real/offline_data
+    target20_data_root: results/real/target20_data
+
+data_protocol:
+  preparation_entrypoint: prepare_offline_data.py
+  dataset_module: common/offline_datasets.py
+  dataset_manifest: dataset_manifest.json
+  ratio_order: [source, target]
+  dataset_roles: [source, target20, target100]
+  target_support_fraction: 0.2
+  fixed_target_support: true
+  observation_normalization:
+    mlp_sac: per_link_rsrp_cio_symmetric_association_binary
+    structured_sac: bs_shared_rsrp_cio_symmetric_association_binary
+    gru_sac: per_link_complete_observation_history
+    transformer_sac: per_link_complete_observation_history
+    bipartite_gnn_sac: bs_shared_rsrp_cio_symmetric_association_binary
+    cql: per_link_rsrp_cio_symmetric_association_binary
+    td3bc: per_link_rsrp_cio_symmetric_association_binary
+  reward_scale: 10.0
+
+offline_rl:
+  entrypoints:
+    mlp_sac:
+      train: train_mlp_sac_offline.py
+      evaluate: eval_mlp_sac_offline.py
+    structured_sac:
+      train: train_structured_sac_offline.py
+      evaluate: eval_structured_sac_offline.py
+      diagnose: diagnose_structured_sac.py
+    gru_sac:
+      train: train_gru_history_sac_offline.py
+      evaluate: eval_gru_history_sac_offline.py
+    transformer_sac:
+      train: train_transformer_sac_offline.py
+      evaluate: eval_transformer_sac_offline.py
+    bipartite_gnn_sac:
+      train: train_bipartite_gnn_sac_offline.py
+      evaluate: eval_bipartite_gnn_sac_offline.py
+    cql:
+      train: train_cql_offline.py
+      evaluate: eval_cql_offline.py
+    td3bc:
+      train: train_td3bc_offline.py
+      evaluate: eval_td3bc_offline.py
+  common:
+    batch_size: 256
+    max_buffer_size: 300000
+    learning_rate: 0.0001
+    gamma: 0.99
+    tau: 0.005
+    alpha: 0.2
+  structured_sac:
+    runtime: fast_v1_log_boundary_synchronization
+    representation_variant: full
+    supported_variants: [full, local_only, global_only]
+    history_len: 8
+    embedding_dim: 32
+    num_heads: 4
+    feedforward_dim: 64
+    auxiliary_loss:
+      enabled: false
+      objective: sac_only
+    ablations:
+      current_snapshot: {history_len: 1}
+  gru_sac:
+    history_length: 8
+    gru_hidden_size: 128
+    hidden_size: 256
+  transformer_sac:
+    history_length: 8
+    embedding_dim: 64
+    num_heads: 4
+    feedforward_dim: 128
+    num_layers: 1
+    hidden_size: 256
+  bipartite_gnn_sac:
+    history_length: 1
+    embedding_dim: 32
+    message_passing_steps: 2
+    message_passing: edge_aware_graphsage
+    aggregation: mean_max
+    hidden_size: 128
+    shared_twin_q_encoder: true
+    auxiliary_loss: false
+  cql:
+    entropy_alpha: 0.2
+    cql_weight: 1.0
+    cql_temperature: 1.0
+    cql_num_actions: 10
+  td3bc:
+    alpha: 2.5
+    policy_noise: 0.2
+    noise_clip: 0.5
+    policy_freq: 2
+
+canonical_entrypoints:
+  generate_synthetic_scenarios: synthetic_scenarios/generate_scenario.py
+  generate_real_scenarios: real_scenarios/generate_scenarios.py
+  collect_synthetic_data: synthetic_scenarios/collect_offline_data.py
+  collect_real_data: real_scenarios/collect_offline_data.py
+  prepare_data: prepare_offline_data.py
+  train_mlp_sac: train_mlp_sac_offline.py
+  evaluate_mlp_sac: eval_mlp_sac_offline.py
+  train_structured_sac: train_structured_sac_offline.py
+  evaluate_structured_sac: eval_structured_sac_offline.py
+  train_gru_sac: train_gru_history_sac_offline.py
+  evaluate_gru_sac: eval_gru_history_sac_offline.py
+  train_transformer_sac: train_transformer_sac_offline.py
+  evaluate_transformer_sac: eval_transformer_sac_offline.py
+  train_bipartite_gnn_sac: train_bipartite_gnn_sac_offline.py
+  evaluate_bipartite_gnn_sac: eval_bipartite_gnn_sac_offline.py
+  train_cql: train_cql_offline.py
+  evaluate_cql: eval_cql_offline.py
+  train_td3bc: train_td3bc_offline.py
+  evaluate_td3bc: eval_td3bc_offline.py
+  run_main_experiment: scripts/run_main_experiment.sh
+  run_ablation: scripts/run_abaltion.sh
+  run_history_length: scripts/run_history_length.sh
