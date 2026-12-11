@@ -26,19 +26,21 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
         self.base_stations = self.config["base_stations"]
         self.mobile_devices = self.config["mobile_devices"]
 
-        self.f_c = 2000
-        self.h_b = 30
-        self.h_m = 1.5
-        self.P_tx_dBm = 20
-        self.G_tx = 14
-        self.G_rx = 0
-        self.cable_loss = 2
+        # COST Hata model parameters
+        self.f_c = 2000  # Carrier frequency (MHz)
+        self.h_b = 30  # Base station antenna height (m)
+        self.h_m = 1.5  # UE antenna height (m)
+        self.P_tx_dBm = 20  # eNodeB transmit power (dBm)
+        self.G_tx = 14  # Base station antenna gain (dBi) - typical value
+        self.G_rx = 0  # UE antenna gain (dBi)
+        self.cable_loss = 2  # Cable loss (dB) - typical value
 
+        # Initialize CIO matrix (CIO values between base stations)
         self.cio_matrix = {}
         for i, bs_i in enumerate(self.base_stations):
             for j, bs_j in enumerate(self.base_stations):
                 if i != j:
-                    self.cio_matrix[(bs_i["id"], bs_j["id"])] = 0
+                    self.cio_matrix[(bs_i["id"], bs_j["id"])] = 0  # Initial CIO is 0
 
         self._configure_factored_spaces()
         self.observation_space = gym.spaces.Box(
@@ -53,14 +55,14 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
         self.rendering = False
 
         self.save_animation_path = self.config.get("save_animation_path", None)
-        self.frames = []
+        self.frames = []  # Store animation frames
 
         self.throughput_history = deque(maxlen=100)
         self.fairness_history = deque(maxlen=100)
         self.blocking_history = deque(maxlen=100)
         self.average_load_history = deque(
             maxlen=100
-        )
+        )  # New: average load history recording
 
         self.device_trajectories = {}
         for device in self.mobile_devices:
@@ -90,7 +92,7 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
             bs["offered_load"] = 0
             bs["served_utilization"] = 0
             bs["required_prbs"] = 0
-            bs["mcs_distribution"] = [0] * 10
+            bs["mcs_distribution"] = [0] * 10  # Only record first 10 MCS indices
 
         for key in self.cio_matrix:
             self.cio_matrix[key] = 0
@@ -128,6 +130,7 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
                     middle_bs["connected_devices"].append(device)
 
         self._measure_rsrp()
+        # self._update_connections()
 
         self._calculate_load()
         throughput = self._calculate_throughput()
@@ -224,13 +227,13 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
         C_m: city center correction factor (0 dB for medium city, 3 dB for metropolitan)
         a(h_m): mobile station antenna height correction factor
         """
-        d_km = max(distance_m / 1000.0, 0.02)
+        d_km = max(distance_m / 1000.0, 0.02)  # Minimum 20m
 
         f = self.f_c
 
         a_hm = (1.1 * math.log10(f) - 0.7) * self.h_m - (1.56 * math.log10(f) - 0.8)
 
-        C_m = 0
+        C_m = 0  # Assume medium city/suburban environment
 
         loss = (
             46.3
@@ -354,6 +357,8 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
             bs["required_prbs"] = current_bs_prb_usage
             bs["offered_load"] = offered_load
             bs["served_utilization"] = min(offered_load, 1.0)
+            # Keep the legacy field as offered load so observations and rewards
+            # preserve overload severity instead of clipping it at one.
             bs["resource_utilization"] = offered_load
             bs["load"] = offered_load
 
@@ -383,7 +388,7 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
         )
 
     def _calculate_blocking(self):
-        blocked_bps = 512 * 1000
+        blocked_bps = self._blocked_bps()
         blocked = sum(
             1
             for device in self.mobile_devices
@@ -409,7 +414,7 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
         elif reward_type == "load_balance":
             loads = [bs["resource_utilization"] for bs in self.base_stations]
             return -np.std(loads)
-        elif reward_type in ("structured_mlb", "mlb_structured"):
+        elif reward_type in ("structured_mlb", "mlb_structured", "structured_mlb_tp"):
             return self._structured_mlb_reward(throughput, blocking)
         elif reward_type == "structured_mlb_cf_debiased":
             return self._structured_mlb_reward(throughput, blocking, use_cf_debias=True)
@@ -486,10 +491,11 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
             "cyan",
             "magenta",
         ]
+        trail_steps = 10
         for i, device in enumerate(self.mobile_devices):
             device_id = device["id"]
             if len(self.device_trajectories[device_id]) > 1:
-                trajectory = list(self.device_trajectories[device_id])
+                trajectory = list(self.device_trajectories[device_id])[-(trail_steps + 1):]
                 x_coords = [pos[0] for pos in trajectory]
                 y_coords = [pos[1] for pos in trajectory]
                 color = colors[i % len(colors)]
@@ -558,21 +564,20 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
         )
         current_fairness = self.fairness_history[-1] if self.fairness_history else 0
         current_blocking = self.blocking_history[-1] if self.blocking_history else 0
-        current_average_load = (
-            self.average_load_history[-1] if self.average_load_history else 0
-        )
+        current_load_std = np.std([bs["resource_utilization"] for bs in self.base_stations])
 
         performance_text = (
-            f"Throughput: {current_throughput:.2f} kbps\n"
+            f"Throughput: {current_throughput / 1e6:.2f} Mbps\n"
             f"Fairness: {current_fairness:.2f}\n"
             f"Blocking: {current_blocking:.2f}\n"
-            f"Load Std: {current_average_load:.2f}\n"
+            f"Load Std: {current_load_std:.2f}\n"
         )
 
-        self.fig.text(
+        self.ax.text(
             0.76,
             0.75,
             performance_text,
+            transform=self.fig.transFigure,
             fontsize=11,
             bbox=dict(facecolor="white", alpha=0.9, boxstyle="round,pad=0.5"),
             verticalalignment="top",
@@ -581,7 +586,7 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
         )
 
         bs_ids = sorted([bs["id"] for bs in self.base_stations])
-        cio_matrix_str = "CIO Matrix:\n"
+        cio_matrix_str = "CIO Matrix (dB):\n"
 
         header = "     " + " ".join([f"BS{id:>4}" for id in bs_ids]) + "\n"
         cio_matrix_str += header
@@ -596,10 +601,11 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
                 row += f"{value:6.2f} "
             cio_matrix_str += row + "\n"
 
-        self.fig.text(
+        self.ax.text(
             0.76,
             0.60,
             cio_matrix_str,
+            transform=self.fig.transFigure,
             fontsize=9,
             bbox=dict(facecolor="lightblue", alpha=0.8, boxstyle="round,pad=0.5"),
             verticalalignment="top",
@@ -617,15 +623,13 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
             ncol=1,
         )
 
-        plt.draw()
-        plt.pause(0.01)
-
+        self.fig.canvas.draw()
         if self.save_animation_path:
-            self.fig.canvas.draw()
             frame = np.array(self.fig.canvas.renderer.buffer_rgba())
             self.frames.append(frame)
 
         if mode == "human":
+            plt.pause(0.01)
             try:
                 input("Press Enter to continue...")
             except (EOFError, KeyboardInterrupt):

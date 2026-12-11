@@ -2,6 +2,8 @@ import numpy as np
 
 
 class FactoredMLBMixin:
+    """Shared helpers for exogenous-context factored MLB environments."""
+
     DEFAULT_OBSERVATION_COMPONENTS = (
         "rsrp",
         "cio",
@@ -19,6 +21,9 @@ class FactoredMLBMixin:
 
     def _user_demand_bps(self):
         return float(self._radio_value("user_demand_bps", self.config.get("user_demand", 1024 * 1000)))
+
+    def _blocked_bps(self):
+        return float(self._radio_value("blocked_bps", 0.5 * self._user_demand_bps()))
 
     def _max_throughput_per_bs(self):
         return self._total_prbs() * 5.0 * self._prb_bandwidth()
@@ -250,7 +255,19 @@ class FactoredMLBMixin:
             ho_count / self.num_devices if self.num_devices else 0.0
         )
 
+        shortfall_weight = float(reward_config.get("shortfall_weight", 0.0))
+        if shortfall_weight > 0.0:
+            total_demand_bps = self.num_devices * self._user_demand_bps()
+            throughput_shortfall = (
+                max(0.0, 1.0 - float(throughput) / total_demand_bps)
+                if total_demand_bps > 0.0
+                else 0.0
+            )
+        else:
+            throughput_shortfall = 0.0
+
         return (
             -reward_config.get("load_weight", 1.0) * load_std
+            - shortfall_weight * throughput_shortfall
             - reward_config.get("handover_weight", 1.0) * handover_rate
         )

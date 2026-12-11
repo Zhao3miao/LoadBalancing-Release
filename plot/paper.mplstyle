@@ -1,0 +1,15 @@
+font.family: Times New Roman
+mathtext.fontset: custom
+mathtext.rm: Times New Roman
+mathtext.it: Times New Roman:italic
+mathtext.bf: Times New Roman:bold
+font.size: 10
+axes.titlesize: 12
+axes.labelsize: 11
+axes.linewidth: 0.9
+xtick.labelsize: 9.8
+ytick.labelsize: 9.8
+legend.fontsize: 10.2
+axes.grid: False
+pdf.fonttype: 42
+ps.fonttype: 42

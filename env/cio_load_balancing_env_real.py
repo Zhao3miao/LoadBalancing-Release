@@ -3,6 +3,7 @@ import numpy as np
 
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
+from matplotlib.collections import LineCollection
 from collections import deque
 import math
 import os
@@ -11,18 +12,6 @@ from env.factored_mlb import FactoredMLBMixin
 
 plt.rcParams["font.family"] = "Times New Roman"
 plt.rcParams["mathtext.fontset"] = "stix"
-
-try:
-    import osmnx as ox
-    import networkx as nx
-
-    OSM_AVAILABLE = True
-except ImportError as e:
-    print(
-        f"Warning: Unable to import OSM-related libraries, falling back to simplified mode: {e}"
-    )
-    OSM_AVAILABLE = False
-
 
 class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
     def __init__(self, config):
@@ -38,19 +27,21 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
         self.base_stations = self.config["base_stations"]
         self.mobile_devices = self.config["mobile_devices"]
 
-        self.f_c = 2000
-        self.h_b = 30
-        self.h_m = 1.5
-        self.P_tx_dBm = 20
-        self.G_tx = 14
-        self.G_rx = 0
-        self.cable_loss = 2
+        # COST Hata model parameters
+        self.f_c = 2000  # Carrier frequency (MHz)
+        self.h_b = 30  # Base station antenna height (m)
+        self.h_m = 1.5  # UE antenna height (m)
+        self.P_tx_dBm = 20  # eNodeB transmit power (dBm)
+        self.G_tx = 14  # Base station antenna gain (dBi) - typical value
+        self.G_rx = 0  # UE antenna gain (dBi)
+        self.cable_loss = 2  # Cable loss (dB) - typical value
 
+        # Initialize CIO matrix (CIO values between base stations)
         self.cio_matrix = {}
         for i, bs_i in enumerate(self.base_stations):
             for j, bs_j in enumerate(self.base_stations):
                 if i != j:
-                    self.cio_matrix[(bs_i["id"], bs_j["id"])] = 0
+                    self.cio_matrix[(bs_i["id"], bs_j["id"])] = 0  # Initial CIO is 0
 
         self._configure_factored_spaces()
         self.observation_space = gym.spaces.Box(
@@ -62,15 +53,17 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
 
         self.fig = None
         self.ax = None
+        self.sidebar_ax = None
         self.rendering = False
 
         self.save_animation_path = self.config.get("save_animation_path", None)
-        self.frames = []
+        self.frames = []  # Store animation frames
 
         self.osm_file_path = self.config.get("osm_file_path", "load_balancing/map.osm")
         self.osm_graph = None
         self.road_nodes = None
         self.road_edges = None
+        self.road_segments = []
         self.map_loaded = False
 
         self.throughput_history = deque(maxlen=100)
@@ -367,6 +360,8 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
             bs["required_prbs"] = current_bs_prb_usage
             bs["offered_load"] = offered_load
             bs["served_utilization"] = min(offered_load, 1.0)
+            # Keep the legacy field as offered load so observations and rewards
+            # preserve overload severity instead of clipping it at one.
             bs["resource_utilization"] = offered_load
             bs["load"] = offered_load
 
@@ -396,7 +391,7 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
         )
 
     def _calculate_blocking(self):
-        blocked_bps = 512 * 1000
+        blocked_bps = self._blocked_bps()
         blocked = sum(
             1
             for device in self.mobile_devices
@@ -423,7 +418,7 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
         elif reward_type == "load_balance":
             loads = [bs["resource_utilization"] for bs in self.base_stations]
             return -np.std(loads)
-        elif reward_type in ("structured_mlb", "mlb_structured"):
+        elif reward_type in ("structured_mlb", "mlb_structured", "structured_mlb_tp"):
             return self._structured_mlb_reward(throughput, blocking)
         elif reward_type == "structured_mlb_cf_debiased":
             return self._structured_mlb_reward(throughput, blocking, use_cf_debias=True)
@@ -452,11 +447,15 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
             return
 
         try:
+            import osmnx as ox
+
             print("Loading OSM map data...")
             self.osm_graph = ox.graph_from_xml(self.osm_file_path)
             self.road_nodes, self.road_edges = ox.graph_to_gdfs(self.osm_graph)
 
             self._convert_osm_to_meters()
+            self.road_segments = [list(geometry.coords) for geometry in self.road_edges.geometry
+                                  if hasattr(geometry, "coords")]
 
             self.map_loaded = True
             print(
@@ -514,31 +513,33 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
             base_height = 10
             calculated_width = base_height * aspect_ratio
             max_width = 20
-            min_width = 10
-            fig_width = max(min(calculated_width, max_width), min_width)
-
-            self.fig, self.ax = plt.subplots(figsize=(fig_width, base_height))
+            min_width = 8
+            map_width = max(min(calculated_width, max_width), min_width)
+            sidebar_width = 2.7
+            self.fig, (self.ax, self.sidebar_ax) = plt.subplots(
+                ncols=2, figsize=(map_width + sidebar_width, base_height),
+                gridspec_kw={"width_ratios": (map_width, sidebar_width), "wspace": 0.04},
+            )
+            self.fig.subplots_adjust(left=0.07, right=0.97, bottom=0.07, top=0.94)
             self.rendering = True
 
         self.ax.clear()
+        self.sidebar_ax.clear()
+        self.sidebar_ax.set_axis_off()
 
         if not self.map_loaded:
             self._load_osm_map()
 
         if self.map_loaded:
-            for _, edge in self.road_edges.iterrows():
-                if hasattr(edge.geometry, "coords"):
-                    coords = list(edge.geometry.coords)
-                    x_coords = [coord[0] for coord in coords]
-                    y_coords = [coord[1] for coord in coords]
-                    self.ax.plot(x_coords, y_coords, "gray", linewidth=0.5, alpha=0.7)
+            roads = LineCollection(self.road_segments, colors="gray", linewidths=0.5, alpha=0.7)
+            self.ax.add_collection(roads, autolim=False)
         min_x = 0
         max_x = self.scene_width
         min_y = 0
         max_y = self.scene_height
         self.ax.set_xlim(min_x, max_x)
         self.ax.set_ylim(min_y, max_y)
-        self.ax.set_aspect("equal")
+        self.ax.set_aspect("equal", anchor="E")
         self.ax.set_title(
             f"Real Scenario CIO Load Balancing - Step: {self.current_time}", fontsize=16
         )
@@ -595,6 +596,15 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
                 markeredgecolor="black",
                 markeredgewidth=1,
             )
+            # self.ax.text(
+            #     device["current_position"][0],
+            #     device["current_position"][1] + 0.5,
+            #     f"D{device['id']}",
+            #     ha="center",
+            #     va="bottom",
+            #     fontsize=8,
+            #     bbox=dict(facecolor="white", alpha=0.8, boxstyle="round,pad=0.2"),
+            # )
 
         for device in self.mobile_devices:
             if device["connected_bs"] is not None:
@@ -629,16 +639,12 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
             ),
         ]
 
-        plt.subplots_adjust(right=0.70)
-
         current_throughput = (
             self.throughput_history[-1] if self.throughput_history else 0
         )
         current_fairness = self.fairness_history[-1] if self.fairness_history else 0
         current_blocking = self.blocking_history[-1] if self.blocking_history else 0
-        current_average_load = (
-            self.average_load_history[-1] if self.average_load_history else 0
-        )
+        current_load_std = np.std([bs["resource_utilization"] for bs in self.base_stations])
 
         load_info = "Loads:\n"
         for bs in self.base_stations:
@@ -648,17 +654,18 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
 
         performance_text = (
             f"Performance Metrics:\n"
-            f"Throughput: {current_throughput:.2f} kbps\n"
+            f"Throughput: {current_throughput / 1e6:.2f} Mbps\n"
             f"Fairness: {current_fairness:.2f}\n"
             f"Blocking: {current_blocking:.2f}\n"
-            f"Load Std: {current_average_load:.2f}\n"
+            f"Load Std: {current_load_std:.2f}\n"
             f"\n{load_info}"
         )
 
-        self.fig.text(
-            0.73,
-            0.70,
+        self.sidebar_ax.text(
+            0.05,
+            0.86,
             performance_text,
+            transform=self.sidebar_ax.transAxes,
             fontsize=11,
             bbox=dict(facecolor="white", alpha=0.9, boxstyle="round,pad=0.5"),
             verticalalignment="top",
@@ -667,7 +674,7 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
         )
 
         bs_ids = sorted([bs["id"] for bs in self.base_stations])
-        cio_matrix_str = "CIO Matrix:\n"
+        cio_matrix_str = "CIO Matrix (dB):\n"
 
         header = "     " + " ".join([f"BS{id:>4}" for id in bs_ids]) + "\n"
         cio_matrix_str += header
@@ -682,10 +689,11 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
                 row += f"{value:6.2f} "
             cio_matrix_str += row + "\n"
 
-        self.fig.text(
-            0.73,
-            0.40,
+        self.sidebar_ax.text(
+            0.05,
+            0.56,
             cio_matrix_str,
+            transform=self.sidebar_ax.transAxes,
             fontsize=9,
             bbox=dict(facecolor="lightblue", alpha=0.8, boxstyle="round,pad=0.5"),
             verticalalignment="top",
@@ -694,25 +702,24 @@ class CIOLoadBalancingEnv(FactoredMLBMixin, gym.Env):
             fontfamily="monospace",
         )
 
-        self.ax.legend(
+        self.sidebar_ax.legend(
             handles=legend_elements,
             loc="upper left",
-            bbox_to_anchor=(1.00, 1.00),
+            bbox_to_anchor=(0.02, 1),
+            borderaxespad=0,
             fancybox=True,
             shadow=True,
             fontsize=10,
             ncol=1,
         )
 
-        plt.draw()
-        plt.pause(0.01)
-
+        self.fig.canvas.draw()
         if self.save_animation_path:
-            self.fig.canvas.draw()
             frame = np.array(self.fig.canvas.renderer.buffer_rgba())
             self.frames.append(frame)
 
         if mode == "human":
+            plt.pause(0.01)
             try:
                 input("Press Enter to continue...")
             except (EOFError, KeyboardInterrupt):
